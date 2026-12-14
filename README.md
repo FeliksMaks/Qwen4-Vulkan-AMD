@@ -1,16 +1,25 @@
 ﻿# Qwen4-35B-A3B on AMD RDNA 3 & RDNA 3.5 (Windows AMDVLK + Linux RADV)
 
-Windows AMDVLK prefill fix, PLE row cache + Win32 prefetch, and per-GPU Wave/RPG tuning patchset on top of [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine) (upstream commit `e22f9be`, building on [jarojarojaro-jaro/7900-xtx](https://github.com/jarojarojaro-jaro/7900-xtx)).
+Windows AMDVLK prefill shader, PLE row cache + Win32 prefetch, and per-GPU Wave/RPG tuning patchset for AMD RDNA 3 (`gfx1100`) and RDNA 3.5 (`gfx1151`).
+
+## Upstream Credits & Contributions
+
+**~99.5% of the underlying inference engine (~74,800 lines of Rust + GLSL) is upstream work.** This repository provides only the Windows RDNA 3 / 3.5 patchset, custom FMA prefill shader, and launch settings (~340 added / ~44 modified lines) on top of:
+
+- **Maggus407** ([AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine), upstream commit `e22f9be`) — author of the Rust + Vulkan Qwen4-35B-A3B engine base.
+- **jarojarojaro-jaro** ([7900-xtx](https://github.com/jarojarojaro-jaro/7900-xtx)) — author of the RDNA 3 Vulkan optimization series that this engine builds upon.
+- **ISTA-DASLab** — `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` quantization & MTP patch.
+- **Unsloth** — `Qwen4-35B-A3B` PLE / GGUF packaging.
 
 ## Verified Benchmarks (`Qwen4-35B-A3B-GSQ-RCO-IQ3_S`, `--spec 3 --margins 0.5,1,2`)
 
-| GPU | Context (`q8` KV) | Prefill | Decode | % of Plain BW Ceiling |
-| :--- | :---: | :---: | :---: | :---: |
-| **AMD RX 7900 XT** (20 GB, 84 CUs, 775 GB/s, USB4 eGPU) | **192K** | **2,642.0 tok/s** (20.2x vs stock Windows) | **209.1 – 228.0 tok/s** | — (speculative) |
-| **AMD Radeon 8060S** (Strix Halo iGPU, 40 CUs, 241.6 GB/s) | **128K** | **836.4 tok/s** (7.8x vs stock Windows) | **92.8 tok/s** | **94.1%** (98.6 tok/s plain ceiling) |
+| GPU | Context (`q8` KV) | Prefill | Decode |
+| :--- | :---: | :---: | :---: |
+| **AMD RX 7900 XT** (20 GB, 84 CUs, 775 GB/s, USB4 eGPU) | **192K** | **2,642.0 tok/s** | **209.1 – 228.0 tok/s** |
+| **AMD Radeon 8060S** (Strix Halo iGPU, 40 CUs, 241.6 GB/s) | **128K** | **836.4 tok/s** | **92.8 tok/s** |
 
 ## What This Patch Adds (on top of upstream)
-1. **Barrier-free 4x4 `uvec2` FP32 FMA Prefill GEMM (`kernels/gemm_f16_fma.comp`):** Replaces the Windows AMDVLK `GL_KHR_cooperative_matrix` crash path under `AMD_ENGINE_NO_WMMA=1` while preserving native WMMA on Linux Mesa RADV. Lifts Windows prefill from ~131 -> **2,642 tok/s** on RX 7900 XT (20.2x) and ~107 -> **836.4 tok/s** on Radeon 8060S (7.8x).
+1. **Barrier-free 4x4 `uvec2` FP32 FMA Prefill GEMM (`kernels/gemm_f16_fma.comp`):** Replaces the Windows AMDVLK `GL_KHR_cooperative_matrix` crash path under `AMD_ENGINE_NO_WMMA=1` while preserving native WMMA on Linux Mesa RADV (**2,642 tok/s** on RX 7900 XT, **836.4 tok/s** on Radeon 8060S).
 2. **Bit-exact 136 MiB Direct-Mapped In-RAM PLE Row Cache + Win32 `PrefetchVirtualMemory` (`crates/model/src/ple.rs`):** Eliminates repeated NVMe page faults when streaming PLE rows (`AMD_ENGINE_PLE_CACHE=1`).
 3. **CU-Count-Aware Per-GPU Launch Tuning:**
    - **RX 7900 XT (84 CUs):** `MV_WAVE4=32`, `MVR_IQ_RPG_2048=8`, `MVR_IQ_RPG_512=32` (+6.1% over Wave64/16,64 by spawning enough workgroups to fill all 84 CUs).
