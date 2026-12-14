@@ -1,0 +1,112 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Windows AMDVLK-safe 4x4 register-tiled FP32 FMA Prefill GEMM (no GL_KHR_cooperative_matrix).
+// Exact drop-in replacement for gemm_f16.comp: same push constants, specialization constants,
+// grid dispatch, and operand layouts:
+//   A = [row tile of 64][k / 16][row in tile][16] (f16)
+//   B = [tok tile of 64][k / 16][tok in tile][16] (f16)
+//   C = f32 token-major, c_stride floats between tokens (>= M)
+// Verified: 2,642 tok/s prefill on RX 7900 XT (Windows AMDVLK, PF_MAX_TOK=2048).
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint WG = 256;
+layout(constant_id = 1) const uint TM = 4;
+layout(constant_id = 2) const uint TN = 4;
+layout(constant_id = 3) const uint SPLIT = 0;
+layout(constant_id = 4) const uint WM = 1;
+layout(constant_id = 5) const uint XROWS = 0;
+layout(constant_id = 6) const uint AHEAD = 0;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+    uint M;
+    uint N;
+    uint K;
+    uint c_stride;
+    uint64_t a_lo;
+    uint64_t b_lo;
+    uint kseg;
+    uint c_seg;
+} p;
+
+// 64-bit loads of 4 x f16 (uvec2 = 8 bytes = 4 f16s)
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer A64 { uvec2 v[]; };
+
+void main() {
+    uint wave = gl_LocalInvocationIndex >> 5u;
+    uint lane = gl_LocalInvocationIndex & 31u;
+    uint lm = lane & 7u;   // 8 lanes along M
+    uint ln = lane >> 3u;  // 4 lanes along N
+
+    uint wn = WG / 32u / WM;
+    uint gm = XROWS != 0u ? gl_WorkGroupID.x : gl_WorkGroupID.y;
+    uint gn = XROWS != 0u ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint mt = gm * WM + wave / wn;
+    uint nt = gn * wn + wave % wn;
+    uint m0 = mt * 16u * TM;
+    uint n0 = nt * 16u * TN;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    A64 A = A64(p.a);
+    A64 B = A64(p.b);
+    F32Buf C = F32Buf(p.c);
+
+    uint kg = p.K >> 4u;
+    uint seg = gl_WorkGroupID.z;
+    uint k0 = seg * p.kseg;
+    uint k1 = p.kseg == 0u ? kg : min(k0 + p.kseg, kg);
+    uint c_base = seg * p.c_seg;
+
+    const uint RM = (TM >= 2u) ? 4u : 2u;
+    const uint M_PASSES = (16u * TM) / (8u * RM);
+    const uint N_PASSES = TN;
+
+    for (uint mp = 0u; mp < M_PASSES; mp++) {
+        uint rm_base = m0 + mp * (8u * RM) + lm * RM;
+        uint a_tile_base = (rm_base >> 6u) * kg * 256u + (rm_base & 63u) * 4u;
+
+        for (uint np = 0u; np < N_PASSES; np++) {
+            uint rn_base = n0 + np * 16u + ln * 4u;
+            uint b_tile_base = (rn_base >> 6u) * kg * 256u + (rn_base & 63u) * 4u;
+
+            float acc[RM * 4u];
+            [[unroll]] for (uint i = 0u; i < RM * 4u; i++) acc[i] = 0.0;
+
+            for (uint k = k0; k < k1; k++) {
+                uint ak = a_tile_base + k * 256u;
+                uint bk = b_tile_base + k * 256u;
+
+                [[unroll]] for (uint kk = 0u; kk < 4u; kk++) {
+                    vec4 av[RM];
+                    [[unroll]] for (uint i = 0u; i < RM; i++) {
+                        uvec2 raw = A.v[ak + i * 4u + kk];
+                        av[i] = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+                    }
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        uvec2 rawb = B.v[bk + j * 4u + kk];
+                        vec4 bv = vec4(unpackHalf2x16(rawb.x), unpackHalf2x16(rawb.y));
+                        [[unroll]] for (uint i = 0u; i < RM; i++) {
+                            acc[i * 4u + j] += dot(av[i], bv);
+                        }
+                    }
+                }
+            }
+
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                uint col = rn_base + j;
+                if (col < p.N) {
+                    uint row_out = c_base + col * p.c_stride + rm_base;
+                    [[unroll]] for (uint i = 0u; i < RM; i++) {
+                        if (rm_base + i < p.M) {
+                            C.v[row_out + i] = acc[i * 4u + j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

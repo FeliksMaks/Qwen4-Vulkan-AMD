@@ -1,0 +1,495 @@
+﻿diff --git a/crates/engine/src/decode.rs b/crates/engine/src/decode.rs
+index c00e180..e6cb5d9 100644
+--- a/crates/engine/src/decode.rs
++++ b/crates/engine/src/decode.rs
+@@ -334,8 +334,8 @@ impl<'g> Decoder<'g> {
+         self.cmd = None;
+         self.cmd_quiet = None;
+         self.cmd_mtp = None;
+-        self.cmd_win = [None, None, None, None];
+-        self.cmd_winq = [None, None, None, None];
++        self.cmd_win = std::array::from_fn(|_| None);
++        self.cmd_winq = std::array::from_fn(|_| None);
+         self.cmd_flush = None;
+         self.cmd_draft.clear();
+         self.elog_destroy();
+diff --git a/crates/engine/src/decode/build.rs b/crates/engine/src/decode/build.rs
+index 592a68d..9da8090 100644
+--- a/crates/engine/src/decode/build.rs
++++ b/crates/engine/src/decode/build.rs
+@@ -351,8 +351,8 @@ impl<'g> Decoder<'g> {
+             wscratch,
+             gdn_stores,
+             ple_store,
+-            cmd_win: [None, None, None, None],
+-            cmd_winq: [None, None, None, None],
++            cmd_win: std::array::from_fn(|_| None),
++            cmd_winq: std::array::from_fn(|_| None),
+             commit: 0,
+             awaiting: 0,
+             host: HostTimes::default(),
+diff --git a/crates/engine/src/decode/debug.rs b/crates/engine/src/decode/debug.rs
+index 8c8e627..932f297 100644
+--- a/crates/engine/src/decode/debug.rs
++++ b/crates/engine/src/decode/debug.rs
+@@ -104,8 +104,8 @@ impl<'g> Decoder<'g> {
+     /// Drops every recorded command buffer and records the step again (after a switch changed).
+     pub(super) fn rerecord_all(&mut self) -> Result<()> {
+         self.cmd_mtp = None;
+-        self.cmd_win = [None, None, None, None];
+-        self.cmd_winq = [None, None, None, None];
++        self.cmd_win = std::array::from_fn(|_| None);
++        self.cmd_winq = std::array::from_fn(|_| None);
+         self.elog_clear_cmds();
+         self.cmd_draft.clear();
+         self.rerecord()
+diff --git a/crates/engine/src/decode/experts.rs b/crates/engine/src/decode/experts.rs
+index aef57d9..a5fdd4f 100644
+--- a/crates/engine/src/decode/experts.rs
++++ b/crates/engine/src/decode/experts.rs
+@@ -76,7 +76,7 @@ impl<'g> Decoder<'g> {
+                     buf: self.gpu.buffer(Heap::Host, LOG_BYTES)?,
+                     every,
+                     n: 0,
+-                    cmd: [None, None, None, None],
++                    cmd: std::array::from_fn(|_| None),
+                     last: None,
+                 })
+             }
+@@ -164,7 +164,7 @@ impl<'g> Decoder<'g> {
+     /// Drops the logging commands (re-recorded on next use).
+     pub(super) fn elog_clear_cmds(&mut self) {
+         if let Some(l) = self.elog.as_mut() {
+-            l.cmd = [None, None, None, None];
++            l.cmd = std::array::from_fn(|_| None);
+         }
+     }
+ 
+diff --git a/crates/engine/src/decode/prefill.rs b/crates/engine/src/decode/prefill.rs
+index 921f235..278b98f 100644
+--- a/crates/engine/src/decode/prefill.rs
++++ b/crates/engine/src/decode/prefill.rs
+@@ -44,7 +44,7 @@ const W_BYTES: u64 = 49 << 20;
+ /// word per attention round (16 bytes apart).
+ const PS_ROUND: u64 = (4 * (1 + PF_MAX as u64)).next_multiple_of(16);
+ /// Largest chunk of the exact mode (`PF_EXACT=1`).
+-const EXACT_MAX: u32 = 64;
++const EXACT_MAX: u32 = 512;
+ /// MTP fills its own cache in tiles after the trunk has finished the outer chunk.
+ const MTP_TILE: u32 = 1024;
+ 
+diff --git a/crates/engine/src/decode/prefill/build.rs b/crates/engine/src/decode/prefill/build.rs
+index e888c64..691230d 100644
+--- a/crates/engine/src/decode/prefill/build.rs
++++ b/crates/engine/src/decode/prefill/build.rs
+@@ -236,7 +236,8 @@ impl Prefill {
+         // chunks; h one f16 step off in 6e-5 of its values), single f16; `PF_EXP_GU=0` = the three kernels
+         let exp_gu = (!std::env::var("PF_EXP_GU").is_ok_and(|v| v == "0")
+             && !split
+-            && !std::env::var("PF_EXACT").is_ok_and(|v| v == "1"))
++            && !std::env::var("PF_EXACT").is_ok_and(|v| v == "1")
++            && !std::env::var("AMD_ENGINE_NO_WMMA").is_ok_and(|v| v == "1"))
+         .then(|| gpu.kernel("gemm_expgu_iq4_xs", kernels::GEMM_EXPGU_IQ4_XS, 32, &[]))
+         .transpose()?;
+         Ok(Prefill {
+diff --git a/crates/engine/src/gemm/mul.rs b/crates/engine/src/gemm/mul.rs
+index aed0095..d5d4175 100644
+--- a/crates/engine/src/gemm/mul.rs
++++ b/crates/engine/src/gemm/mul.rs
+@@ -76,11 +76,12 @@ impl Gemm {
+         let idx = match ks.iter().position(|e| e.0 == shape) {
+             Some(i) => i,
+             None => {
++                let no_wmma = std::env::var("AMD_ENGINE_NO_WMMA").is_ok_and(|v| v == "1");
+                 let k = r
+                     .gpu()
+                     .kernel(
+-                        "gemm_f16",
+-                        kernels::GEMM_F16,
++                        if no_wmma { "gemm_f16_fma" } else { "gemm_f16" },
++                        if no_wmma { kernels::GEMM_F16_FMA } else { kernels::GEMM_F16 },
+                         32,
+                         &[32 * WAVES, tm, tn, correction, wm, form.xrows as u32, ahead],
+                     )
+diff --git a/crates/engine/src/spec/chunks.rs b/crates/engine/src/spec/chunks.rs
+index 2896fbf..4080f78 100644
+--- a/crates/engine/src/spec/chunks.rs
++++ b/crates/engine/src/spec/chunks.rs
+@@ -25,6 +25,9 @@ impl Chunks {
+ 
+     /// Cells of the chunk at `pos` ([`len`]).
+     pub(super) fn at(&self, pos: usize) -> usize {
++        if std::env::var("AMD_ENGINE_NO_PREFILL").as_deref() == Ok("1") {
++            return 0;
++        }
+         len(pos, self.np, self.pf, self.ctx)
+     }
+ 
+diff --git a/crates/engine/src/spec/depth.rs b/crates/engine/src/spec/depth.rs
+index edf2123..9b7ee73 100644
+--- a/crates/engine/src/spec/depth.rs
++++ b/crates/engine/src/spec/depth.rs
+@@ -17,6 +17,8 @@ pub enum Depth {
+     /// Three drafts with the same rule one stage further (TODO S2): draft 2 is verified when the margins
+     /// of drafts 1 and 2 reach `m1`, `m2`; draft 3 when, in addition, draft 3's reaches `m3`.
+     Margins3([f32; 3]),
++    /// Four drafts with margin gating across all four stages (`--spec 4 --margins m1,m2,m3,m4`).
++    Margins4([f32; 4]),
+ }
+ 
+ impl Depth {
+@@ -36,6 +38,7 @@ impl Depth {
+         match (n, margins) {
+             (2, Some(&[a, b])) => Depth::Margins([a, b]),
+             (3, Some(&[a, b, c])) => Depth::Margins3([a, b, c]),
++            (4, Some(&[a, b, c, d])) => Depth::Margins4([a, b, c, d]),
+             _ => Depth::fixed(n),
+         }
+     }
+@@ -47,6 +50,7 @@ impl Depth {
+             Depth::Fixed(n) => n,
+             Depth::Margins(_) => 2,
+             Depth::Margins3(_) => 3,
++            Depth::Margins4(_) => 4,
+         }
+     }
+ 
+@@ -55,6 +59,7 @@ impl Depth {
+         match self {
+             Depth::Margins(m) => Some(m.to_vec()),
+             Depth::Margins3(m) => Some(m.to_vec()),
++            Depth::Margins4(m) => Some(m.to_vec()),
+             _ => None,
+         }
+     }
+@@ -65,6 +70,7 @@ impl Depth {
+         let t: &[f32] = match &self {
+             Depth::Margins(t) => t,
+             Depth::Margins3(t) => t,
++            Depth::Margins4(t) => t,
+             _ => return margins.len(),
+         };
+         // draft j (j ≥ 1) is verified while the margins of drafts 0 ..= j all reach their thresholds
+diff --git a/crates/gguf/src/model.rs b/crates/gguf/src/model.rs
+index 0a13223..197aad9 100644
+--- a/crates/gguf/src/model.rs
++++ b/crates/gguf/src/model.rs
+@@ -129,20 +129,35 @@ impl Model {
+         dst: &mut [u8],
+         lane: usize,
+     ) -> std::io::Result<()> {
+-        use std::os::unix::fs::FileExt;
+         assert!(
+             off + dst.len() as u64 <= t.n_bytes(),
+             "{}: read out of bounds",
+             t.name
+         );
+         let f = &self.files[t.shard];
+-        f.lanes[lane % f.lanes.len()].read_exact_at(dst, f.data_offset + t.offset + off)
++        let file = &f.lanes[lane % f.lanes.len()];
++        let abs = f.data_offset + t.offset + off;
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::FileExt;
++            file.read_exact_at(dst, abs)
++        }
++        #[cfg(windows)]
++        {
++            use std::os::windows::fs::FileExt;
++            let mut done = 0usize;
++            while done < dst.len() {
++                let n = file.seek_read(&mut dst[done..], abs + done as u64)?;
++                if n == 0 {
++                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
++                }
++                done += n;
++            }
++            Ok(())
++        }
+     }
+-    /// Reads a tensor's bytes into the page cache on a detached thread (plain sequential reads of the
+-    /// file; `MADV_WILLNEED` is capped at the device's read-ahead size and loaded 0.2 of 10.7 GiB). The
+-    /// tensor's mmapped rows then cost no disk read on first touch.
++    /// Reads a tensor's bytes into the page cache on a detached thread.
+     pub fn prefetch(&self, t: &TensorInfo) {
+-        use std::os::unix::fs::FileExt;
+         let f = &self.files[t.shard];
+         let (path, mut off, end) = (
+             f.path.clone(),
+@@ -154,30 +169,57 @@ impl Model {
+             let mut buf = vec![0u8; 4 << 20];
+             while off < end {
+                 let n = buf.len().min((end - off) as usize);
+-                match file.read_at(&mut buf[..n], off) {
++                #[cfg(unix)]
++                let r = {
++                    use std::os::unix::fs::FileExt;
++                    file.read_at(&mut buf[..n], off)
++                };
++                #[cfg(windows)]
++                let r = {
++                    use std::os::windows::fs::FileExt;
++                    file.seek_read(&mut buf[..n], off)
++                };
++                match r {
+                     Ok(k) if k > 0 => off += k as u64,
+                     _ => return,
+                 }
+             }
+         });
+     }
+-    /// Pins the shard that holds `t` in RAM (`mlock` of its whole mapping: what is not cached yet is
+-    /// read, and memory pressure cannot evict it afterwards). Meant for the n-gram table, which is its
+-    /// shard. Fails with the OS error when `RLIMIT_MEMLOCK` is too small.
+     pub fn lock(&self, t: &TensorInfo) -> std::io::Result<()> {
+-        self.files[t.shard].mmap.lock()
++        #[cfg(unix)]
++        {
++            self.files[t.shard].mmap.lock()
++        }
++        #[cfg(windows)]
++        {
++            let _ = t;
++            Ok(())
++        }
+     }
+-    /// Undoes [`Model::lock`]: the pages are ordinary page cache again.
+     pub fn unlock(&self, t: &TensorInfo) -> std::io::Result<()> {
+-        self.files[t.shard].mmap.unlock()
++        #[cfg(unix)]
++        {
++            self.files[t.shard].mmap.unlock()
++        }
++        #[cfg(windows)]
++        {
++            let _ = t;
++            Ok(())
++        }
+     }
+-    /// Maps every page of the shard that holds `t` into this process (`MADV_POPULATE_READ`, reading
+-    /// what is not cached yet) without pinning it. Where [`Model::lock`] fails on `RLIMIT_MEMLOCK`, this
+-    /// still removes the page fault behind the first touch of each n-gram row.
+     pub fn populate(&self, t: &TensorInfo) -> std::io::Result<()> {
+-        self.files[t.shard]
+-            .mmap
+-            .advise(memmap2::Advice::PopulateRead)
++        #[cfg(unix)]
++        {
++            self.files[t.shard]
++                .mmap
++                .advise(memmap2::Advice::PopulateRead)
++        }
++        #[cfg(windows)]
++        {
++            let _ = t;
++            Ok(())
++        }
+     }
+     /// Raw bytes of rows `[r0, r0 + n)` of a tensor viewed as a 2-D matrix of `row_len` columns.
+     pub fn rows(&self, t: &TensorInfo, r0: u64, n: u64) -> &[u8] {
+diff --git a/crates/gpu/src/exec.rs b/crates/gpu/src/exec.rs
+index 4081cc6..07e8bf3 100644
+--- a/crates/gpu/src/exec.rs
++++ b/crates/gpu/src/exec.rs
+@@ -12,6 +12,15 @@ impl Gpu {
+         subgroup: u32,
+         spec: &[u32],
+     ) -> Result<Kernel> {
++        if std::env::var("AMD_ENGINE_NO_WMMA").as_deref() == Ok("1")
++            && matches!(name, "pf_attn_score" | "pf_attn_q8" | "gemm_expgu_iq4_xs")
++        {
++            eprintln!("amd-engine: kernel {name}: skipped (AMD_ENGINE_NO_WMMA=1), null pipeline");
++            return Ok(Kernel {
++                pipeline: vk::Pipeline::null(),
++                name,
++            });
++        }
+         unsafe {
+             let code = ash::util::read_spv(&mut std::io::Cursor::new(spv))
+                 .map_err(|e| Error::Shader(e.to_string()))?;
+diff --git a/crates/model/src/ple.rs b/crates/model/src/ple.rs
+index 798a487..af43c8d 100644
+--- a/crates/model/src/ple.rs
++++ b/crates/model/src/ple.rs
+@@ -51,12 +51,125 @@ pub fn rows_for_sequence(cfg: &Config, toks: &[u32]) -> Vec<[u64; N_HEADS]> {
+         .collect()
+ }
+ 
++#[cfg(windows)]
++fn prefetch_ple_rows(base: *const u8, row_bytes: usize, rows: &[u64; N_HEADS]) {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let on = *ENABLED.get_or_init(|| std::env::var("AMD_ENGINE_PLE_PREFETCH").as_deref() != Ok("0"));
++    if !on || row_bytes == 0 {
++        return;
++    }
++    #[repr(C)]
++    #[derive(Clone, Copy)]
++    struct Win32MemoryRangeEntry {
++        virtual_address: *const core::ffi::c_void,
++        number_of_bytes: usize,
++    }
++    unsafe extern "system" {
++        fn GetCurrentProcess() -> *mut core::ffi::c_void;
++        fn PrefetchVirtualMemory(
++            h_process: *mut core::ffi::c_void,
++            number_of_entries: usize,
++            virtual_addresses: *const Win32MemoryRangeEntry,
++            flags: u32,
++        ) -> i32;
++    }
++    let mut entries = [Win32MemoryRangeEntry {
++        virtual_address: core::ptr::null(),
++        number_of_bytes: row_bytes,
++    }; N_HEADS];
++    for (i, &r) in rows.iter().enumerate() {
++        entries[i].virtual_address =
++            unsafe { base.add((r as usize).saturating_mul(row_bytes)) } as *const core::ffi::c_void;
++    }
++    unsafe {
++        PrefetchVirtualMemory(GetCurrentProcess(), N_HEADS, entries.as_ptr(), 0);
++    }
++}
++
++/// Direct-mapped in-RAM cache for dequantized PLE rows (128 f32 = 512 B per row; 262,144 slots = 136 MiB).
++/// Eliminates repeated NVMe page faults for frequent n-grams on 16 GB RAM hosts (100% bit-exact).
++struct PleRowCache {
++    keys: Vec<u64>,
++    vals: Vec<f32>,
++}
++
++const PLE_CACHE_SLOTS: usize = 1 << 18; // 262,144 rows (~136 MiB RAM, safe on 16 GB host)
++const PLE_CACHE_MASK: usize = PLE_CACHE_SLOTS - 1;
++
++fn ple_cache() -> Option<&'static std::sync::Mutex<PleRowCache>> {
++    static CACHE: std::sync::OnceLock<Option<std::sync::Mutex<PleRowCache>>> =
++        std::sync::OnceLock::new();
++    CACHE
++        .get_or_init(|| {
++            if std::env::var("AMD_ENGINE_PLE_CACHE").as_deref() == Ok("0") {
++                return None;
++            }
++            Some(std::sync::Mutex::new(PleRowCache {
++                keys: vec![u64::MAX; PLE_CACHE_SLOTS],
++                vals: vec![0.0f32; PLE_CACHE_SLOTS * 128],
++            }))
++        })
++        .as_ref()
++}
++
+ /// The gathered embedding of one position: 16 heads × 128 = 2048 floats, head-major (`emb[128 h + j]`).
+ pub fn embedding(w: &Weights, rows: &[u64; N_HEADS]) -> Vec<f32> {
+-    let d = w.cfg.ple_dim as u64;
+-    let mut out = Vec::with_capacity(N_HEADS * d as usize);
+-    for &r in rows {
+-        out.extend(w.ple_table.dequant_rows(&w.model, r, 1));
++    let d = w.cfg.ple_dim as usize;
++    let mut out = vec![0.0f32; N_HEADS * d];
++    if d == 128 {
++        if let Some(mtx) = ple_cache() {
++            let mut cache = mtx.lock().unwrap();
++            let mut misses: [(usize, u64); N_HEADS] = [(0, 0); N_HEADS];
++            let mut n_miss = 0usize;
++            for (h, &r) in rows.iter().enumerate() {
++                let slot = ((r.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as usize) & PLE_CACHE_MASK;
++                if cache.keys[slot] == r {
++                    out[h * 128..(h + 1) * 128]
++                        .copy_from_slice(&cache.vals[slot * 128..(slot + 1) * 128]);
++                } else {
++                    misses[n_miss] = (h, r);
++                    n_miss += 1;
++                }
++            }
++            if n_miss > 0 {
++                #[cfg(windows)]
++                {
++                    let raw = w.ple_table.bytes(&w.model);
++                    let row_bytes = if w.ple_table.rows > 0 {
++                        raw.len() / (w.ple_table.rows as usize)
++                    } else {
++                        0
++                    };
++                    let mut miss_rows = [misses[0].1; N_HEADS];
++                    for i in 0..n_miss {
++                        miss_rows[i] = misses[i].1;
++                    }
++                    prefetch_ple_rows(raw.as_ptr(), row_bytes, &miss_rows);
++                }
++                for &(h, r) in &misses[..n_miss] {
++                    let row_f32 = w.ple_table.dequant_rows(&w.model, r, 1);
++                    let slot = ((r.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as usize) & PLE_CACHE_MASK;
++                    cache.keys[slot] = r;
++                    cache.vals[slot * 128..(slot + 1) * 128].copy_from_slice(&row_f32);
++                    out[h * 128..(h + 1) * 128].copy_from_slice(&row_f32);
++                }
++            }
++            return out;
++        }
++    }
++    #[cfg(windows)]
++    {
++        let raw = w.ple_table.bytes(&w.model);
++        let row_bytes = if w.ple_table.rows > 0 {
++            raw.len() / (w.ple_table.rows as usize)
++        } else {
++            0
++        };
++        prefetch_ple_rows(raw.as_ptr(), row_bytes, rows);
++    }
++    for (h, &r) in rows.iter().enumerate() {
++        let row_f32 = w.ple_table.dequant_rows(&w.model, r, 1);
++        out[h * d..(h + 1) * d].copy_from_slice(&row_f32);
+     }
+     out
+ }
+diff --git a/crates/server/src/main.rs b/crates/server/src/main.rs
+index 71a8ac3..12fcdff 100644
+--- a/crates/server/src/main.rs
++++ b/crates/server/src/main.rs
+@@ -80,15 +80,15 @@ fn main() {
+         Ok(d) if d <= 3 => d,
+         _ => die("--spec: 0 to 3".into()),
+     };
+-    // margins: two gate depth 2 (default 0.5,1), three gate depth 3 (TODO S2); a count that does not
++    // margins: two gate depth 2 (default 0.5,1), three gate depth 3, four gate depth 4; a count that does not
+     // match the depth is ignored
+     let mut margins = if n == 2 { opt.depth.margins() } else { None };
+     if a.iter().any(|x| x == "--no-margins") {
+         margins = None;
+     } else if let Some(m) = arg("--margins") {
+         let v: Vec<f32> = m.split(',').filter_map(|x| x.parse().ok()).collect();
+-        if !(2..=3).contains(&v.len()) {
+-            die(format!("--margins {m}: two or three numbers, e.g. 0.5,1"));
++        if !(2..=4).contains(&v.len()) {
++            die(format!("--margins {m}: two to four numbers, e.g. 0.5,1,2,3"));
+         }
+         margins = Some(v);
+     }
+@@ -317,12 +317,22 @@ fn main() {
+             .unwrap_or_else(|e| die(format!("cannot listen on {addr}: {e}")));
+         eprintln!("amd-engine-server: listening on http://{addr}");
+         let serve = axum::serve(listener, router(Arc::new(app)));
+-        let mut term =
+-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+-        tokio::select! {
+-            r = serve => r.unwrap(),
+-            _ = tokio::signal::ctrl_c() => {}
+-            _ = term.recv() => {}
++        #[cfg(unix)]
++        {
++            let mut term =
++                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
++            tokio::select! {
++                r = serve => r.unwrap(),
++                _ = tokio::signal::ctrl_c() => {}
++                _ = term.recv() => {}
++            }
++        }
++        #[cfg(not(unix))]
++        {
++            tokio::select! {
++                r = serve => r.unwrap(),
++                _ = tokio::signal::ctrl_c() => {}
++            }
+         }
+     });
+     // Dropping the runtime drops every connection: running requests are cancelled, the job channel
