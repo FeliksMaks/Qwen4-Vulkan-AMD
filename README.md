@@ -13,19 +13,22 @@
 
 ---
 
-## Best Verified Numbers (`Qwen4-35B-A3B-GSQ-RCO-IQ3_S`, Windows 11, RX 7900 XT 20 GB)
+## Best Verified Numbers (`Qwen4-35B-A3B-GSQ-RCO-IQ3_S`, Windows 11, RX 7900 XT `gfx1100` & Strix Halo 8060S `gfx1151`)
 
-| Engine / Kernel Version | Mode / Workload | Decode | Prefill | Parity / Verification |
-| :--- | :--- | :---: | :---: | :---: |
-| **1. Carnelian `q4_lite` + DFlash2 Q8** *(HIP, 10,240/10,240 experts in VRAM)* | `code` (256 tok, `--spec 6`, `STRATA_VERIFY_ASYNC_LAUNCH=0`) | **`354.74 tok/s`** | — | **`64/64` exact** vs reference |
-| **1. Carnelian `q4_lite` + DFlash2 Q8** | `fact` (256 tok, `--spec 6`, sync / `conf 0.40 + lc 3`) | **`193.71`** / **`208.96 tok/s`** | — | `64/64` exact (`26/64` tie w/ `conf 0.40`) |
-| **1. Carnelian `q4_lite` + DFlash2 Q8** | `story` (256 tok, `--spec 8`, `conf 0.35 + suffix 3`) | **`152.55 tok/s`** | — | Greedy tie-break (`22/64`) |
-| **1. Carnelian `q4_lite` + `MTP4`** | `code` / `fact` / `story` (256 tok, no suffix) | `260.81` / `189.31` / `138.75 tok/s` | **`2,438.0 tok/s`** *(4K cold, `STRATA_GDN_CHUNKED=1`)* | **`64/64` exact** (`code`, `fact`) |
-| **2. `qwen4-vk` (Rust + Vulkan)** | Plain / `--spec 2` (`g1` + `MVR_IQ_RPG_2048=16` + `HC_DOWN_RPG=5`) | **`159.4`** / **`216.3–218.8 tok/s`** *(short burst pk 228)* | **`2,642.0 tok/s`** *(192K ctx, `q8` KV)* | Bit-exact (`tok_hash = 6036060e1f702bbb`) |
-| **2. `qwen4-vk` (Radeon 8060S iGPU)** | `128K` ctx (`q8` KV, Wave64, `RPG=16/64`) | **`92.8 tok/s`** | **`836.4 tok/s`** | — |
-| **3. `qwen4-amd` (HIP WP5)** | `--spec 2`, `p=512`, `n=128` (`Q6K_RPT2` + `IQ3S_WP5`) | **`112.9 med / 115.6 pk tok/s`** *(vs `107.7` off)* | — | **`187/192 (97.40%)`** teacher gate |
+| Engine / Kernel Version | GPU | Mode / Workload | Decode | Prefill | Parity / Verification |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| **1. Carnelian `q4_lite` + DFlash2 Q8** *(10,240/10,240 experts in VRAM)* | **RX 7900 XT** (`gfx1100`, 20 GB) | `code` (256 tok, `--spec 6`, `STRATA_VERIFY_ASYNC_LAUNCH=0`) | **`354.74 tok/s`** | — | **`64/64` exact** |
+| **1. Carnelian `q4_lite` + DFlash2 Q8** | **RX 7900 XT** (`gfx1100`, 20 GB) | `fact` (256 tok, `--spec 6`, sync / `conf 0.40 + lc 3`) | **`193.71`** / **`208.96 tok/s`** | — | `64/64` exact (`26/64` tie w/ `conf 0.40`) |
+| **1. Carnelian `q4_lite` + DFlash2 Q8** | **RX 7900 XT** (`gfx1100`, 20 GB) | `story` (256 tok, `--spec 8`, `conf 0.35 + suffix 3`) | **`152.55 tok/s`** | — | Greedy tie-break (`22/64`) |
+| **1. Carnelian `q4_lite` + `MTP4`** | **RX 7900 XT** (`gfx1100`, 20 GB) | `code` / `fact` / `story` (256 tok, no suffix) | `260.81` / `189.31` / `138.75 tok/s` | **`2,438.0 tok/s`** *(4K cold, `GDN_CHUNKED=1`)* | **`64/64` exact** (`code`, `fact`) |
+| **1. Carnelian `q4_lite` + DFlash2 Q8** | **Strix Halo 8060S** (`gfx1151`, 43.7 GB UMA) | `code` (256 tok, `--spec 6`, `HC_Q8=1`, `ASYNC=0`) | **`159.01 tok/s`** *(vs `55.9–59.3` prev `maya.exe`)* | `41.16 tok/s` *(25 tok)* | **`64/64` exact** |
+| **1. Carnelian `q4_lite` + DFlash2 Q8** | **Strix Halo 8060S** (`gfx1151`, 43.7 GB UMA) | `fact` (256 tok, `--spec 6`, `HC_Q8=1`, `ASYNC=0`) | **`95.63 tok/s`** *(beats `94.5` plain BW ceiling!)* | `42.90 tok/s` *(27 tok)* | **`64/64` exact** |
+| **1. Carnelian `q4_lite` + `MTP4`** | **Strix Halo 8060S** (`gfx1151`, 43.7 GB UMA) | `code` / `fact` (256 tok, `HC_Q8=1`, no suffix) | `111.83` / `82.70 tok/s` | `33.79` / `36.83 tok/s` | **`64/64` exact** |
+| **2. `qwen4-vk` (Rust + Vulkan)** | **RX 7900 XT** (`gfx1100`, 20 GB) | Plain / `--spec 2` (`g1` + `RPG_2048=16` + `HC_DOWN_RPG=5`) | **`159.4`** / **`216.3–218.8 tok/s`** *(short burst pk 228)* | **`2,642.0 tok/s`** *(192K ctx, `q8` KV)* | Bit-exact (`6036060e1f702bbb`) |
+| **2. `qwen4-vk` (Rust + Vulkan)** | **Strix Halo 8060S** (`gfx1151`, 40 CUs) | `128K` ctx (`q8` KV, Wave64, `RPG=16/64`) | **`92.8 tok/s`** | **`836.4 tok/s`** | — |
+| **3. `qwen4-amd` (HIP WP5)** | **RX 7900 XT** (`gfx1100`, 20 GB) | `--spec 2`, `p=512`, `n=128` (`Q6K_RPT2` + `IQ3S_WP5`) | **`112.9 med / 115.6 pk tok/s`** *(vs `107.7` off)* | — | **`187/192 (97.40%)`** teacher gate |
 
-*(All `Carnelian` numbers are on RX 7900 XT 20 GB, Windows 11, with `3.2 GiB` free VRAM at `8K` ctx. Earlier `qwen4-vk` `209.1–228.0` depended on draft acceptance on shorter bursts; standard 160-tok `reason` is `216.3–218.8 tok/s`.)*
+*(Also measured real-world long HTML5 Canvas codegen on RX 7900 XT `Carnelian q4_lite + DFlash2 Q8`: **`279.11 tok/s`** across `6,144` non-looping tokens at `1,714.91 tok/s` prefill, `spec=6, conf=0, suffix=0`. On Windows 11, RX 7900 XT leaves `3.2 GiB` free VRAM at `8K` ctx; Strix Halo 8060S has `43.72 GB` free UMA and ran `8/8` tests with **`64/64` exact parity**.)*
 
 ---
 
@@ -37,25 +40,28 @@ Files added in [`carnelian-hip/`](carnelian-hip/):
   - `engine/src/core/native_dense.cpp`: split fused `.attn_qkv_gate.weight` (30 GDN layers) into `.attn_qkv.weight` + `.attn_gate.weight` and skip MTP block `blk.40.*` so Project Maya's `GSQ-RCO-IQ3_S` pack loads cleanly.
 - [`qwen4_dflash2_gguf_to_df2p.py`](carnelian-hip/qwen4_dflash2_gguf_to_df2p.py) — converts an existing `dflash-Qwen4-35B-A3B-Q8_0.gguf` directly into Carnelian's `DF2P` pack (`81` tensors, `356.6 MB`, `Q8_0` matrices copied byte-for-byte + `Q4_0` selector codebooks, `taps=[19,23,27,31,35]`, `tap=block-input`) with **zero downloads**.
 
-### Build (Windows HIP, `gfx1100`)
+### Build (Windows HIP, `gfx1100` RX 7900 XT & `gfx1151` Strix Halo 8060S)
 ```powershell
 # Ensure Windows Kits mt.exe is on PATH for lld-link manifest embedding
+# Use -DCMAKE_HIP_ARCHITECTURES=gfx1100 (RX 7900 XT), gfx1151 (Strix Halo 8060S), or "gfx1100;gfx1151"
 cmake -S carnelian-ref/engine -B carnelian-build-q4lite -G Ninja `
   -DCMAKE_BUILD_TYPE=Release `
   -DSTRATA_GEOMETRY=q4_lite -DSTRATA_HALO_Q4_BUILD=ON `
-  -DCMAKE_HIP_ARCHITECTURES=gfx1100
-cmake --build carnelian-build-q4lite --target strata -j 16
+  -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1151"
+cmake --build carnelian-build-q4lite --target strata -j 8
 ```
 
 ### Verified Windows WDDM Findings (Do NOT Blindly Copy Linux ROCm Flags!)
-| Flag | Measured Effect on Windows 11 RX 7900 XT | Verdict |
-| :--- | :--- | :---: |
-| `STRATA_HC_Q8=1` *(auto-on)* | `code`: `327.37 → 352.06` (**`+7.5%`**), `fact`: `182.20 → 191.29` (**`+5.0%`**), `64/64` exact | **Keep ON** |
-| `STRATA_VERIFY_ASYNC_LAUNCH=0` | `code`: `351.52 → 354.74` (**`+0.9%`**), `fact`: `190.58 → 193.71` (**`+1.6%`**), `64/64` exact | **Set `0` on Windows** |
-| `STRATA_GDN_CHUNKED=1` | `4K` cold prefill: `2,380.7 → 2,438.0 tok/s` (**`+2.4%`**), TTFT `-53.4 ms` | **Opt-in ON** |
-| `STRATA_SH_STREAM=1` *(Linux default)* | `code`: `350.0 → 212.65 tok/s` (**`-39%`**, `T6: 12.95 → 21.41 ms`) | **Leave OFF on WDDM** |
-| `STRATA_SIDE_MIXER=2` *(Linux default)* | `code`: `350.0 → 178.72 tok/s` (**`-49%`**, `T6: 12.95 → 25.74 ms`) | **Leave OFF on WDDM** |
-| Both `SH_STREAM=1` + `SIDE_MIXER=2` | `code`: `350.0 → 140.91 tok/s` (**`-60%`**, `T6: 12.95 → 33.86 ms`) | **Leave OFF on WDDM** |
+| Flag | RX 7900 XT (`gfx1100`) | Strix Halo 8060S (`gfx1151`) | Verdict |
+| :--- | :--- | :--- | :---: |
+| `STRATA_HC_Q8=1` *(auto-on)* | `code`: `327.37 → 352.06` (**`+7.5%`**), `fact`: `182.20 → 191.29` (**`+5.0%`**) | `code`: `146.00 → 159.01` (**`+8.9%`**), `fact`: `83.76 → 95.63` (**`+14.2%`**) | **Keep ON** *(bigger win on LPDDR5X!)* |
+| `STRATA_VERIFY_ASYNC_LAUNCH=0` | `code`: `351.52 → 354.74` (**`+0.9%`**), `fact`: `190.58 → 193.71` (**`+1.6%`**) | `64/64` exact (`spec=6` wins over `spec=8 + suffix=3`) | **Set `0` on Windows** |
+| `STRATA_GDN_CHUNKED=1` | `4K` cold prefill: `2,380.7 → 2,438.0 tok/s` (**`+2.4%`**), TTFT `-53.4 ms` | — | **Opt-in ON** |
+| `STRATA_SH_STREAM=1` *(Linux default)* | `code`: `350.0 → 212.65 tok/s` (**`-39%`**, `T6: 12.95 → 21.41 ms`) | — | **Leave OFF on WDDM** |
+| `STRATA_SIDE_MIXER=2` *(Linux default)* | `code`: `350.0 → 178.72 tok/s` (**`-49%`**, `T6: 12.95 → 25.74 ms`) | — | **Leave OFF on WDDM** |
+| Both `SH_STREAM=1` + `SIDE_MIXER=2` | `code`: `350.0 → 140.91 tok/s` (**`-60%`**, `T6: 12.95 → 33.86 ms`) | — | **Leave OFF on WDDM** |
+
+Helper scripts: [`carnelian-hip/run-carnelian-7900xt.ps1`](carnelian-hip/run-carnelian-7900xt.ps1) and [`carnelian-hip/run-carnelian-8060s.ps1`](carnelian-hip/run-carnelian-8060s.ps1).
 
 *(Also pass `--mtp-draft-vocab carnelian-ref/terminal/data/draft_vocab_en.bin` with `--draft dflash2 --draft-fallback none` if your `mtp/` directory does not contain `draft_vocab.bin`.)*
 
