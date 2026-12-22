@@ -1,0 +1,367 @@
+--- a/src/kernels/cuda/native_mmvq.cu
++++ b/src/kernels/cuda/native_mmvq.cu
+@@ -620,6 +620,74 @@
+         d8[i] = __low2float(x[bq8_offset + 2 * i].ds);
+     }
+     return q6_q8_dot_impl(vl, vh, u, w->scales + scale_offset, w->d, d8);
++}
++
++__device__ __forceinline__ float q6_q8_dot_cached(const Q6KBlock* __restrict__ w,
++                                                  int iqs, const int* __restrict__ u,
++                                                  const float* __restrict__ d8) {
++    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
++    const int vh_shift = 2 * ((iqs % 16) / 8);
++    const int vl = load_int_b2(w->ql, iqs);
++    const int vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
++    return q6_q8_dot_impl(vl, vh, u, w->scales + scale_offset, w->d, d8);
++}
++
++static inline bool q6k_rpt2_on(int n_in, int n_out) {
++    if (n_in < 1024 || n_out < 1024) return false;
++    static const int env = []() {
++        const char* e = std::getenv("MAYA_Q6K_RPT2");
++        return (e && e[0] != '\0') ? (std::atoi(e) != 0 ? 1 : 0) : -1;
++    }();
++    if (env >= 0) return env != 0;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) return false;
++    static int cache[16] = {};
++    const int idx = dev & 15;
++    if (cache[idx] == 0) {
++        cudaDeviceProp pr{};
++        if (cudaGetDeviceProperties(&pr, dev) == cudaSuccess)
++            cache[idx] = (pr.multiProcessorCount >= 32) ? 1 : -1;
++        else
++            cache[idx] = -1;
++    }
++    return cache[idx] > 0;
++}
++
++// 1 warp per row, 2 rows per warp (8 rows/block, zero LDS/barrier, shared x reads).
++__launch_bounds__(WARPS * WARP, 1)
++__global__ void native_q6_k_rpt2_kernel(const Q6KBlock* __restrict__ w,
++                                        const Q81Block* __restrict__ x,
++                                        float* __restrict__ y, int n_in, int n_out) {
++    const int warp = int(threadIdx.y);
++    const int lane = int(threadIdx.x);
++    const int row0 = (int(blockIdx.x) * WARPS + warp) * 2;
++    if (row0 >= n_out) return;
++    const bool has1 = (row0 + 1 < n_out);
++    const int blocks_per_row = n_in / 256;
++    const Q6KBlock* w0 = w + std::size_t(row0) * blocks_per_row;
++    const Q6KBlock* w1 = w0 + blocks_per_row;
++    const int bq8_offset = 4 * (lane / 16) + (lane % 16) / 8;
++    const int qi_lane = lane % 8;
++    float acc0 = 0.0f;
++    float acc1 = 0.0f;
++    for (int kbx = 0; kbx < blocks_per_row; ++kbx) {
++        const Q81Block* xk = x + kbx * 8;
++        int u[2];
++        float d8[2];
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            u[i] = reinterpret_cast<const int*>(xk[bq8_offset + 2 * i].qs)[qi_lane];
++            d8[i] = __low2float(xk[bq8_offset + 2 * i].ds);
++        }
++        acc0 += q6_q8_dot_cached(w0 + kbx, lane, u, d8);
++        if (has1) acc1 += q6_q8_dot_cached(w1 + kbx, lane, u, d8);
++    }
++    const float v0 = warp_sum(acc0);
++    if (lane == 0) y[row0] = v0;
++    if (has1) {
++        const float v1 = warp_sum(acc1);
++        if (lane == 0) y[row0 + 1] = v1;
++    }
+ }
+ 
+ // Q6_K generic MMVQ: QK=256, QI=32, VDR=1, four blocks per iteration.
+@@ -1376,7 +1444,10 @@
+     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+     const auto s = static_cast<cudaStream_t>(stream);
+     const dim3 threads(WARP, WARPS);
+-    if (n_in / 256 < WARPS * WARP / 32) {
++    if (q6k_rpt2_on(n_in, n_out)) {
++        const unsigned blocks = unsigned((std::size_t(n_out) + (WARPS * 2) - 1) / (WARPS * 2));
++        native_q6_k_rpt2_kernel<<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
++    } else if (n_in / 256 < WARPS * WARP / 32) {
+         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+         native_q6_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+     } else {
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -607,6 +607,243 @@
+     for (int c = 0; c < 8; ++c) if (c < m) s[c] = warp_sum(s[c]);
+ }
+ 
++// WP5 IQ3_S fast paths (MAYA_IQ3S_WP5=0 rollback):
++// 1. Short-K down (nb == 2, 16 sub-blocks/row): 16 lanes/row (zero idle lanes), RPT=2 (32 rows/block -> 4x fewer LDS loads).
++// 2. Gate/Up (nb == 8): 2 rows/warp (16 rows/block -> 2x fewer LDS loads & shared Q8_1 reads).
++__device__ __forceinline__ float iq3s_sub_dot_lds(const block_iq3_s* bq3, int iqs,
++                                                  const uint32_t* __restrict__ s_grid,
++                                                  const int* u0, const int* u1, float d8) {
++    const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
++    const uint8_t* qs = (const uint8_t*) &qs_packed;
++    const int qh = bq3->qh[iqs >> 1];
++    const int signs_packed_32 = get_int_b2(bq3->signs, iqs >> 1);
++    const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
++    const int sc = 1 + 2 * ((bq3->scales[iqs >> 2] >> ((iqs << 1) & 0x04)) & 0x0F);
++    const float d_w = __half2float(bq3->d);
++    int sumi = 0;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const int l0 = j * 2;
++        const int2 grid_pos = make_int2((int) s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
++                                        (int) s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
++        const int signs0 = __vcmpne4(((signs_packed_8[j] & 0x03) << 7) | ((signs_packed_8[j] & 0x0C) << 21), 0x00000000);
++        const int signs1 = __vcmpne4(((signs_packed_8[j] & 0x30) << 3) | ((signs_packed_8[j] & 0xC0) << 17), 0x00000000);
++        sumi = ggml_cuda_dp4a(__vsub4(grid_pos.x ^ signs0, signs0), u0[j], sumi);
++        sumi = ggml_cuda_dp4a(__vsub4(grid_pos.y ^ signs1, signs1), u1[j], sumi);
++    }
++    return (d_w * d8) * (sumi * sc);
++}
++
++__device__ __forceinline__ float half_warp_sum(float v) {
++#pragma unroll
++    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 16);
++    return v;
++}
++
++__global__ void __launch_bounds__(256) native_down_iq3s_wp5_nb2_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                                      const int32_t* __restrict__ grp_start,
++                                                                      const int32_t* __restrict__ n_groups,
++                                                                      const int32_t* __restrict__ ent_dst,
++                                                                      const block_q8_1* __restrict__ hq, NativeExpertLayout L,
++                                                                      float* __restrict__ out) {
++    const int g = blockIdx.y;
++    if (g >= *n_groups) return;
++    __shared__ uint32_t s_grid[512];
++    s_grid[threadIdx.x] = iq3s_grid[threadIdx.x];
++    s_grid[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
++    __syncthreads();
++    const int half = threadIdx.x >> 4;
++    const int hl = threadIdx.x & 15;
++    const int r0 = blockIdx.x * 32 + half;
++    const int r1 = r0 + 16;
++    if (r0 >= L.n_embd) return;
++    const bool has1 = (r1 < L.n_embd);
++    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++    const uint8_t* wr0 = blob + L.down_off + (size_t) r0 * L.d_row;
++    const uint8_t* wr1 = wr0 + 16 * L.d_row;
++    const int kbx = hl >> 3, iqs = 2 * (hl & 7);
++    const int xoff = kbx * 8 + (iqs >> 1);
++    const block_iq3_s* b0 = (const block_iq3_s*) wr0 + kbx;
++    const block_iq3_s* b1 = (const block_iq3_s*) wr1 + kbx;
++    // Pre-unpack both rows' signed codebook words once for all tokens in the expert group.
++    const int2 qs0p = make_int2(get_int_b2(b0->qs, iqs + 0), get_int_b2(b0->qs, iqs + 1));
++    const int qh0 = b0->qh[iqs >> 1];
++    const int sg0p = get_int_b2(b0->signs, iqs >> 1);
++    const int sc0 = 1 + 2 * ((b0->scales[iqs >> 2] >> ((iqs << 1) & 0x04)) & 0x0F);
++    const float d0 = __half2float(b0->d);
++    int2 qs1p = make_int2(0, 0);
++    int qh1 = 0, sg1p = 0, sc1 = 0;
++    float d1 = 0.0f;
++    if (has1) {
++        qs1p = make_int2(get_int_b2(b1->qs, iqs + 0), get_int_b2(b1->qs, iqs + 1));
++        qh1 = b1->qh[iqs >> 1];
++        sg1p = get_int_b2(b1->signs, iqs >> 1);
++        sc1 = 1 + 2 * ((b1->scales[iqs >> 2] >> ((iqs << 1) & 0x04)) & 0x0F);
++        d1 = __half2float(b1->d);
++    }
++    const uint8_t* qs0 = (const uint8_t*) &qs0p;
++    const uint8_t* sg0 = (const uint8_t*) &sg0p;
++    const uint8_t* qs1 = (const uint8_t*) &qs1p;
++    const uint8_t* sg1 = (const uint8_t*) &sg1p;
++    int gl0[4], gh0[4], gl1[4], gh1[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const int l0 = j * 2;
++        const int2 g0 = make_int2((int) s_grid[qs0[l0 + 0] | ((qh0 << (8 - l0)) & 0x100)],
++                                  (int) s_grid[qs0[l0 + 1] | ((qh0 << (7 - l0)) & 0x100)]);
++        const int sn0a = __vcmpne4(((sg0[j] & 0x03) << 7) | ((sg0[j] & 0x0C) << 21), 0);
++        const int sn0b = __vcmpne4(((sg0[j] & 0x30) << 3) | ((sg0[j] & 0xC0) << 17), 0);
++        gl0[j] = __vsub4(g0.x ^ sn0a, sn0a);
++        gh0[j] = __vsub4(g0.y ^ sn0b, sn0b);
++        if (has1) {
++            const int2 g1 = make_int2((int) s_grid[qs1[l0 + 0] | ((qh1 << (8 - l0)) & 0x100)],
++                                      (int) s_grid[qs1[l0 + 1] | ((qh1 << (7 - l0)) & 0x100)]);
++            const int sn1a = __vcmpne4(((sg1[j] & 0x03) << 7) | ((sg1[j] & 0x0C) << 21), 0);
++            const int sn1b = __vcmpne4(((sg1[j] & 0x30) << 3) | ((sg1[j] & 0xC0) << 17), 0);
++            gl1[j] = __vsub4(g1.x ^ sn1a, sn1a);
++            gh1[j] = __vsub4(g1.y ^ sn1b, sn1b);
++        }
++    }
++    const int hb = (int) (L.n_ff / 32);
++    const int e0 = grp_start[g], e1 = grp_start[g + 1];
++    for (int e = e0; e < e1; ++e) {
++        const block_q8_1* bx = hq + (size_t) e * hb + xoff;
++        int sumi0 = 0, sumi1 = 0;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int u0 = get_int_b4(bx->qs, j * 2 + 0);
++            const int u1 = get_int_b4(bx->qs, j * 2 + 1);
++            sumi0 = ggml_cuda_dp4a(gl0[j], u0, sumi0);
++            sumi0 = ggml_cuda_dp4a(gh0[j], u1, sumi0);
++            if (has1) {
++                sumi1 = ggml_cuda_dp4a(gl1[j], u0, sumi1);
++                sumi1 = ggml_cuda_dp4a(gh1[j], u1, sumi1);
++            }
++        }
++        const float d8 = __low2float(bx->ds);
++        const float v0 = half_warp_sum((d0 * d8) * (sumi0 * sc0));
++        if (hl == 0) out[(size_t) ent_dst[e] * L.n_embd + r0] = v0;
++        if (has1) {
++            const float v1 = half_warp_sum((d1 * d8) * (sumi1 * sc1));
++            if (hl == 0) out[(size_t) ent_dst[e] * L.n_embd + r1] = v1;
++        }
++    }
++}
++
++__global__ void __launch_bounds__(256) native_gu_iq3s_wp5_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                                  const int32_t* __restrict__ grp_start,
++                                                                  const int32_t* __restrict__ n_groups,
++                                                                  const int32_t* __restrict__ ent_tok,
++                                                                  const block_q8_1* __restrict__ xq, NativeExpertLayout L,
++                                                                  float* __restrict__ gate, float* __restrict__ up) {
++    const int g = blockIdx.y;
++    if (g >= *n_groups) return;
++    __shared__ uint32_t s_grid[512];
++    s_grid[threadIdx.x] = iq3s_grid[threadIdx.x];
++    s_grid[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
++    __syncthreads();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row0 = blockIdx.x * 16 + warp;
++    if (row0 >= 2 * L.n_ff) return;
++    const bool is_up0 = row0 >= L.n_ff;
++    const int r0 = is_up0 ? row0 - (int) L.n_ff : row0;
++    const int r1 = r0 + 8;
++    const bool has1 = (r1 < (int) L.n_ff);
++    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++    const uint8_t* wr0 = blob + (is_up0 ? L.up_off : 0) + (size_t) r0 * L.gu_row;
++    const uint8_t* wr1 = wr0 + 8 * L.gu_row;
++    const int nb = (int) (L.n_embd / 256), xb = (int) (L.n_embd / 32);
++    const int e0 = grp_start[g], e1 = grp_start[g + 1];
++    float* dst = is_up0 ? up : gate;
++    for (int b = e0; b < e1; b += 8) {
++        const int m = (e1 - b < 8) ? (e1 - b) : 8;
++        int toks[8];
++        float s0[8], s1[8];
++#pragma unroll
++        for (int c = 0; c < 8; ++c) {
++            s0[c] = s1[c] = 0.0f;
++            toks[c] = c < m ? ent_tok[b + c] : 0;
++        }
++        for (int k = lane; k < nb * 8; k += 32) {
++            const int kbx = k >> 3, iqs = 2 * (k & 7);
++            const int xoff = kbx * 8 + (iqs >> 1);
++            const block_iq3_s* b0 = (const block_iq3_s*) wr0 + kbx;
++            const block_iq3_s* b1 = (const block_iq3_s*) wr1 + kbx;
++            // Decode row0 once across up to 8 tokens.
++            int gl0[4], gh0[4], gl1[4], gh1[4];
++            const int2 qs0p = make_int2(get_int_b2(b0->qs, iqs + 0), get_int_b2(b0->qs, iqs + 1));
++            const int qh0 = b0->qh[iqs >> 1];
++            const int sg0p = get_int_b2(b0->signs, iqs >> 1);
++            const int sc0 = 1 + 2 * ((b0->scales[iqs >> 2] >> ((iqs << 1) & 0x04)) & 0x0F);
++            const float d0 = __half2float(b0->d);
++            const uint8_t* qs0 = (const uint8_t*) &qs0p;
++            const uint8_t* sg0 = (const uint8_t*) &sg0p;
++            int2 qs1p = make_int2(0, 0);
++            int qh1 = 0, sg1p = 0, sc1 = 0;
++            float d1 = 0.0f;
++            if (has1) {
++                qs1p = make_int2(get_int_b2(b1->qs, iqs + 0), get_int_b2(b1->qs, iqs + 1));
++                qh1 = b1->qh[iqs >> 1];
++                sg1p = get_int_b2(b1->signs, iqs >> 1);
++                sc1 = 1 + 2 * ((b1->scales[iqs >> 2] >> ((iqs << 1) & 0x04)) & 0x0F);
++                d1 = __half2float(b1->d);
++            }
++            const uint8_t* qs1 = (const uint8_t*) &qs1p;
++            const uint8_t* sg1 = (const uint8_t*) &sg1p;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int l0 = j * 2;
++                const int2 g0 = make_int2((int) s_grid[qs0[l0 + 0] | ((qh0 << (8 - l0)) & 0x100)],
++                                          (int) s_grid[qs0[l0 + 1] | ((qh0 << (7 - l0)) & 0x100)]);
++                const int sn0a = __vcmpne4(((sg0[j] & 0x03) << 7) | ((sg0[j] & 0x0C) << 21), 0);
++                const int sn0b = __vcmpne4(((sg0[j] & 0x30) << 3) | ((sg0[j] & 0xC0) << 17), 0);
++                gl0[j] = __vsub4(g0.x ^ sn0a, sn0a);
++                gh0[j] = __vsub4(g0.y ^ sn0b, sn0b);
++                if (has1) {
++                    const int2 g1 = make_int2((int) s_grid[qs1[l0 + 0] | ((qh1 << (8 - l0)) & 0x100)],
++                                              (int) s_grid[qs1[l0 + 1] | ((qh1 << (7 - l0)) & 0x100)]);
++                    const int sn1a = __vcmpne4(((sg1[j] & 0x03) << 7) | ((sg1[j] & 0x0C) << 21), 0);
++                    const int sn1b = __vcmpne4(((sg1[j] & 0x30) << 3) | ((sg1[j] & 0xC0) << 17), 0);
++                    gl1[j] = __vsub4(g1.x ^ sn1a, sn1a);
++                    gh1[j] = __vsub4(g1.y ^ sn1b, sn1b);
++                }
++            }
++#pragma unroll
++            for (int c = 0; c < 8; ++c) {
++                if (c < m) {
++                    const block_q8_1* bx = xq + (size_t) toks[c] * xb + xoff;
++                    int sumi0 = 0, sumi1 = 0;
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const int u0 = get_int_b4(bx->qs, j * 2 + 0);
++                        const int u1 = get_int_b4(bx->qs, j * 2 + 1);
++                        sumi0 = ggml_cuda_dp4a(gl0[j], u0, sumi0);
++                        sumi0 = ggml_cuda_dp4a(gh0[j], u1, sumi0);
++                        if (has1) {
++                            sumi1 = ggml_cuda_dp4a(gl1[j], u0, sumi1);
++                            sumi1 = ggml_cuda_dp4a(gh1[j], u1, sumi1);
++                        }
++                    }
++                    const float d8 = __low2float(bx->ds);
++                    s0[c] += (d0 * d8) * (sumi0 * sc0);
++                    if (has1) s1[c] += (d1 * d8) * (sumi1 * sc1);
++                }
++            }
++        }
++#pragma unroll
++        for (int c = 0; c < 8; ++c) {
++            if (c < m) {
++                const float v0 = warp_sum(s0[c]);
++                if (lane == 0) dst[(size_t) (b + c) * L.n_ff + r0] = v0;
++                if (has1) {
++                    const float v1 = warp_sum(s1[c]);
++                    if (lane == 0) dst[(size_t) (b + c) * L.n_ff + r1] = v1;
++                }
++            }
++        }
++    }
++}
++
+ __global__ void __launch_bounds__(256) native_gu_iq3s_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                  const int32_t* __restrict__ grp_start,
+                                                                  const int32_t* __restrict__ n_groups,
+@@ -1385,6 +1622,7 @@
+     const auto* X = (const block_q8_1*) x_q8_1;
+     static const bool iq_multi = [] { const char* v = std::getenv("MAYA_IQ_MULTI"); return v == nullptr || std::atoi(v) != 0; }();
+     static const bool iq3s_lds = [] { const char* v = std::getenv("MAYA_IQ3S_LDS"); return v == nullptr || std::atoi(v) != 0; }();
++    static const bool iq3s_wp5 = [] { const char* v = std::getenv("MAYA_IQ3S_WP5"); return v == nullptr || std::atoi(v) != 0; }();
+     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) cap_groups);
+     if (L.u_type >= 0 && L.u_type != L.gu_type) {
+         // a mixed layer: the gate rows by their type, the up rows by theirs (two launches, the same products)
+@@ -1405,7 +1643,10 @@
+             case 17: native_gu_multi_kernel<17><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+             case 18: native_gu_multi_kernel<18><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+             case 21:
+-                if (iq3s_lds) native_gu_iq3s_lds_kernel<<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++                if (iq3s_wp5 && (L.n_ff % 16 == 0)) {
++                    const dim3 ggu2((unsigned) ((2 * L.n_ff + 15) / 16), (unsigned) cap_groups);
++                    native_gu_iq3s_wp5_kernel<<<ggu2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++                } else if (iq3s_lds) native_gu_iq3s_lds_kernel<<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                 else native_gu_multi_kernel<21><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                 break;
+             case 22: native_gu_multi_kernel<22><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+@@ -1445,7 +1686,10 @@
+             case 13: native_down_multi_kernel<13><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+             case 18: native_down_multi_kernel<18><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+             case 21:
+-                if (iq3s_lds) native_down_iq3s_lds_kernel<<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++                if (iq3s_wp5 && L.n_ff == 512) {
++                    const dim3 gd2((unsigned) ((L.n_embd + 31) / 32), (unsigned) cap_groups);
++                    native_down_iq3s_wp5_nb2_kernel<<<gd2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++                } else if (iq3s_lds) native_down_iq3s_lds_kernel<<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                 else native_down_multi_kernel<21><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                 break;
+             case 22: native_down_multi_kernel<22><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;

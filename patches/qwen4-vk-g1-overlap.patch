@@ -1,0 +1,33 @@
+--- a/kernels/inc/mvr_iq_2048_gu.glsl
++++ b/kernels/inc/mvr_iq_2048_gu.glsl
+@@ -55,20 +55,21 @@
+         uint64_t roff = uint64_t(min(row, p.rows - 1u)) * uint64_t(p.row_bytes);
+ 
+         float vg = 0.0;
++        float vu = 0.0;
+         if (row < rend) {
+             IqRaw rg = iq_load_sub32(wag + roff, is);
++            IqRaw ru = iq_load_sub32(wau + roff, is);
+             vg = iq_eval_sub32(rg, is, xr);
+-        }
+-        for (uint o = 16u; o > 0u; o >>= 1u) vg += subgroupShuffleXor(vg, o);
+-        if ((t & 31u) == 0u) pwg[i * 8u + wave] = vg;
+-
+-        float vu = 0.0;
+-        if (row < rend) {
+-            IqRaw ru = iq_load_sub32(wau + roff, is);
+             vu = iq_eval_sub32(ru, is, xr);
+         }
+-        for (uint o = 16u; o > 0u; o >>= 1u) vu += subgroupShuffleXor(vu, o);
+-        if ((t & 31u) == 0u) pwu[i * 8u + wave] = vu;
++        for (uint o = 16u; o > 0u; o >>= 1u) {
++            vg += subgroupShuffleXor(vg, o);
++            vu += subgroupShuffleXor(vu, o);
++        }
++        if ((t & 31u) == 0u) {
++            pwg[i * 8u + wave] = vg;
++            pwu[i * 8u + wave] = vu;
++        }
+     }
+     barrier();
+     uint row = r0 + t;
